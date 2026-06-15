@@ -7,8 +7,9 @@ import 'vue-cropper/dist/index.css'
 import { VueCropper } from 'vue-cropper'
 import { houseStore } from '@/store'
 import * as XLSX from 'xlsx'
-import { uploadCert, exportExcel as exportExcelApi } from '@/api'
+import { uploadCert } from '@/api'
 import { API_BASE_URL } from '@/config'
+import { compressImageIfNeeded } from '@/utils/imageCompression'
 
 const router = useRouter()
 const isLoading = ref(false)
@@ -17,6 +18,7 @@ const cropperImg = ref('')
 const cropperRef = ref(null)
 const uploadedImageUrl = ref('')
 const currentFile = ref(null)
+const originalFileName = ref('') // Store original filename for compressed uploads
 
 // OCR Table data
 const ocrTableData = ref([])
@@ -66,7 +68,7 @@ const nextStep = () => {
     ElMessage.warning('请输入有效的建筑面积')
     return
   }
-  // 修正年份校验逻辑：houseInfo.year 应该是一个有效对象或值
+  // 修正年份校验逻辑
   if (!houseInfo.year) {
     ElMessage.warning('请选择建成年份')
     return
@@ -87,30 +89,46 @@ const nextStep = () => {
   router.push('/home/step2')
 }
 
-const handleBeforeUpload = (file) => {
+const handleBeforeUpload = async (file) => {
   const isImage = file.type.startsWith('image/')
   if (!isImage) {
     ElMessage.error('请上传图片文件 (JPG, PNG)')
     return false
   }
-  // 限制文件大小，例如 10MB
-  const isLt10M = file.size / 1024 / 1024 < 10
-  if (!isLt10M) {
-    ElMessage.error('上传图片大小不能超过 10MB!')
-    return false
-  }
 
+  // Store original filename
+  originalFileName.value = file.name
   currentFile.value = file
-  const reader = new FileReader()
-  reader.onload = (e) => {
-    cropperImg.value = e.target.result
-    cropperVisible.value = true
+
+  // Compress if larger than 10MB
+  if (file.size > 10 * 1024 * 1024) {
+    ElMessage.info('图片较大，正在压缩...')
+    const compressed = await compressImageIfNeeded(file, 18432)
+    if (!compressed) {
+      ElMessage.error('图片压缩后仍超过20MB，请上传更小的图片')
+      return false
+    }
+    // Use compressed blob for cropper preview
+    const reader = new FileReader()
+    reader.onload = (e) => {
+      cropperImg.value = e.target.result
+      cropperVisible.value = true
+    }
+    reader.onerror = () => {
+      ElMessage.error('读取文件失败，请重试')
+    }
+    reader.readAsDataURL(compressed)
+  } else {
+    const reader = new FileReader()
+    reader.onload = (e) => {
+      cropperImg.value = e.target.result
+      cropperVisible.value = true
+    }
+    reader.onerror = () => {
+      ElMessage.error('读取文件失败，请重试')
+    }
+    reader.readAsDataURL(file)
   }
-  // 错误处理
-  reader.onerror = () => {
-    ElMessage.error('读取文件失败，请重试')
-  }
-  reader.readAsDataURL(file)
   return false // Prevent auto upload by el-upload default action
 }
 
@@ -245,11 +263,6 @@ const downloadExcel = () => {
   }
 }
 
-const handleUploadSuccess = (response) => {
-  // Logic to handle OCR result from backend
-  console.log('OCR Result:', response)
-}
-
 const reUpload = () => {
   uploadedImageUrl.value = ''
   currentFile.value = null
@@ -363,12 +376,12 @@ const openOriginalImage = () => {
         <el-form :model="houseInfo" label-position="top">
           <!-- Form rows... -->
           <el-row :gutter="20">
-            <el-col :span="16">
+            <el-col :sm="16" :xs="24">
               <el-form-item label="房产地址">
                 <el-input v-model="houseInfo.address" placeholder="请输入完整房产地址" />
               </el-form-item>
             </el-col>
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="所在城市">
                 <el-input v-model="houseInfo.city" placeholder="请输入所在城市" />
               </el-form-item>
@@ -376,21 +389,21 @@ const openOriginalImage = () => {
           </el-row>
 
           <el-row :gutter="20">
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="建筑面积 (㎡)">
                 <el-input-number v-model="houseInfo.area" :precision="2" :step="0.1" controls-position="right" style="width: 100%" />
               </el-form-item>
             </el-col>
-            <el-col :span="16">
+            <el-col :sm="16" :xs="24">
               <el-form-item label="户型">
                 <div class="layout-group">
-                  <el-input-number v-model="houseInfo.rooms" :min="0" :max="10" controls-position="right" style="width: 22%" />
+                  <el-input-number v-model="houseInfo.rooms" :min="0" :max="10" controls-position="right" style="flex: 1; min-width: 0" />
                   <span class="unit">室</span>
-                  <el-input-number v-model="houseInfo.halls" :min="0" :max="10" controls-position="right" style="width: 22%" />
+                  <el-input-number v-model="houseInfo.halls" :min="0" :max="10" controls-position="right" style="flex: 1; min-width: 0" />
                   <span class="unit">厅</span>
-                  <el-input-number v-model="houseInfo.kitchens" :min="0" :max="10" controls-position="right" style="width: 22%" />
+                  <el-input-number v-model="houseInfo.kitchens" :min="0" :max="10" controls-position="right" style="flex: 1; min-width: 0" />
                   <span class="unit">厨</span>
-                  <el-input-number v-model="houseInfo.bathrooms" :min="0" :max="10" controls-position="right" style="width: 22%" />
+                  <el-input-number v-model="houseInfo.bathrooms" :min="0" :max="10" controls-position="right" style="flex: 1; min-width: 0" />
                   <span class="unit">卫</span>
                 </div>
               </el-form-item>
@@ -398,7 +411,7 @@ const openOriginalImage = () => {
           </el-row>
 
           <el-row :gutter="20">
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="房屋结构">
                 <el-select v-model="houseInfo.structure" placeholder="请选择" style="width: 100%">
                   <el-option label="平层" value="平层" />
@@ -406,7 +419,7 @@ const openOriginalImage = () => {
                 </el-select>
               </el-form-item>
             </el-col>
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="装修情况">
                 <el-select v-model="houseInfo.decoration" placeholder="请选择" style="width: 100%">
                   <el-option label="毛坯" value="毛坯" />
@@ -415,7 +428,7 @@ const openOriginalImage = () => {
                 </el-select>
               </el-form-item>
             </el-col>
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="绿化率 (%)">
                 <el-input-number v-model="houseInfo.green_rate" :min="0" :max="100" controls-position="right" style="width: 100%" />
               </el-form-item>
@@ -423,7 +436,7 @@ const openOriginalImage = () => {
           </el-row>
 
           <el-row :gutter="20">
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="所在楼层">
                 <el-select v-model="houseInfo.floor" placeholder="请选择" style="width: 100%">
                   <el-option label="低楼层" value="低" />
@@ -432,7 +445,7 @@ const openOriginalImage = () => {
                 </el-select>
               </el-form-item>
             </el-col>
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="朝向">
                 <el-select v-model="houseInfo.direction" placeholder="请选择" style="width: 100%">
                   <el-option label="东" value="东" />
@@ -446,7 +459,7 @@ const openOriginalImage = () => {
                 </el-select>
               </el-form-item>
             </el-col>
-            <el-col :span="8">
+            <el-col :sm="8" :xs="24">
               <el-form-item label="建成年份">
                 <el-date-picker v-model="houseInfo.year" type="year" placeholder="年份" style="width: 100%" />
               </el-form-item>
@@ -559,7 +572,12 @@ const openOriginalImage = () => {
 
 <style scoped>
 .step-one-container {
-  animation: fadeIn 0.5s ease-in-out;
+  animation: fadeSlideIn 0.5s ease-out;
+}
+
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateY(18px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .header-section {
@@ -569,7 +587,8 @@ const openOriginalImage = () => {
 .step-title {
   color: #2c3e50;
   font-size: 1.8rem;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
+  font-weight: 700;
 }
 
 .step-description {
@@ -579,7 +598,12 @@ const openOriginalImage = () => {
 }
 
 .upload-card, .form-card, .image-display-card, .ocr-table-card {
-  border-radius: 12px;
+  border-radius: 16px;
+  transition: box-shadow 0.3s ease;
+}
+
+.upload-card:hover, .form-card:hover, .image-display-card:hover, .ocr-table-card:hover {
+  box-shadow: 0 4px 20px rgba(0,0,0,0.06);
 }
 
 .upload-ocr-row {
@@ -628,8 +652,15 @@ const openOriginalImage = () => {
 
 :deep(.el-upload-dragger) {
   padding: 60px 20px;
-  background-color: #fafafa;
-  border: 2px dashed #dcdfe6;
+  background-color: #fafbfc;
+  border: 2px dashed #d0d7de;
+  border-radius: 16px;
+  transition: all 0.3s ease;
+}
+
+:deep(.el-upload-dragger:hover) {
+  border-color: #409eff;
+  background-color: #f0f7ff;
 }
 
 .uploaded-container {
@@ -645,7 +676,7 @@ const openOriginalImage = () => {
   height: 300px;
   position: relative;
   background-color: #f5f7fa;
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
   border: 1px solid #e4e7ed;
 }
@@ -660,12 +691,18 @@ const openOriginalImage = () => {
   bottom: 0;
   left: 0;
   right: 0;
-  background: rgba(0, 0, 0, 0.5);
-  padding: 10px;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(4px);
+  padding: 12px;
   display: flex;
   justify-content: center;
   align-items: center;
   gap: 15px;
+  transition: opacity 0.3s ease;
+}
+
+.image-preview-wrapper-large:hover .image-actions-overlay {
+  opacity: 1;
 }
 
 .card-header {
@@ -673,6 +710,7 @@ const openOriginalImage = () => {
   display: flex;
   align-items: center;
   gap: 8px;
+  font-size: 1.05rem;
 }
 
 .floor-group, .layout-group {
@@ -685,6 +723,7 @@ const openOriginalImage = () => {
   margin: 0 4px;
   color: #606266;
   font-size: 14px;
+  font-weight: 500;
 }
 
 :deep(.el-input-number.is-controls-right .el-input-number__decrease),
@@ -697,33 +736,112 @@ const openOriginalImage = () => {
   text-align: right;
 }
 
+.action-footer .el-button {
+  padding: 14px 36px;
+  font-size: 1.05rem;
+  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.action-footer .el-button:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(0,123,255,0.3);
+}
+
 .cropper-wrapper {
   height: 400px;
+  border-radius: 12px;
+  overflow: hidden;
 }
 
-.ml-10 {
-  margin-left: 10px;
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+/* Weight Items */
 .weight-item {
   text-align: center;
-  padding: 5px;
+  padding: 8px 4px;
+  background: #fafbfc;
+  border-radius: 10px;
+  transition: all 0.2s ease;
 }
-.weight-item span {
+
+.weight-item:hover {
+  background: #f0f7ff;
+}
+
+.weight-item span:first-child {
   display: block;
   font-size: 12px;
   color: #606266;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
+  font-weight: 500;
 }
+
 .weight-value {
   display: inline-block;
-  margin-top: 5px;
-  font-size: 12px;
+  margin-top: 4px;
+  font-size: 13px;
   color: #409EFF;
-  font-weight: bold;
+  font-weight: 700;
+}
+
+/* Form enhancements */
+:deep(.el-form-item__label) {
+  font-weight: 600;
+  color: #303133;
+}
+
+:deep(.el-select .el-input__wrapper),
+:deep(.el-input-number .el-input__wrapper) {
+  border-radius: 8px;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .upload-ocr-row {
+    flex-direction: column;
+  }
+  .step-title {
+    font-size: 1.4rem;
+  }
+  .step-description {
+    font-size: 0.9rem;
+  }
+  .image-preview-wrapper-large {
+    height: 220px;
+  }
+  .layout-group {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .weight-item span:first-child {
+    font-size: 11px;
+  }
+  :deep(.el-upload-dragger) {
+    padding: 40px 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .step-title {
+    font-size: 1.2rem;
+  }
+  .step-description {
+    font-size: 0.82rem;
+  }
+  .header-section {
+    margin-bottom: 18px;
+  }
+  .image-preview-wrapper-large {
+    height: 180px;
+  }
+  .action-footer .el-button {
+    width: 100%;
+    padding: 12px 24px;
+    font-size: 0.95rem;
+  }
+  .cropper-wrapper {
+    height: 280px;
+  }
+  :deep(.el-dialog) {
+    width: 95% !important;
+  }
 }
 </style>

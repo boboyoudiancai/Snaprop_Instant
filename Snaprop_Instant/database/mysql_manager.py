@@ -63,11 +63,34 @@ class MySQLManager():
         return self._cursor
 
     def get_table(self, city):
-        # 先在静态映射里找
+        """根据城市名称获取对应的数据表名，支持归一化和DB回退"""
+        if not city:
+            return None
+        city = city.strip()
+        # 1. 静态映射直接查找
         table = self.city_tables.get(city)
-        if table: return table
-        # 如果没找到，尝试拼音或查询数据库（这里简化为：如果没找到就查数据库或者直接返回None）
-        # 实际项目中建议在数据库有一张映射表
+        if table:
+            return table
+        # 2. 去掉"市"后缀再试
+        if city.endswith('市'):
+            table = self.city_tables.get(city[:-1])
+            if table:
+                return table
+        # 3. 尝试加"市"后缀再试（处理 OCR 可能漏掉"市"的情况）
+        table = self.city_tables.get(city + '市')
+        if table:
+            return table
+        # 4. 回退：查询数据库 city 表
+        try:
+            query = "SELECT table_name FROM city WHERE city_name IN (%s, %s)"
+            self._cursor.execute(query, (city, city + '市'))
+            row = self._cursor.fetchone()
+            if row and row[0]:
+                table_name = row[0]
+                MySQLManager.city_tables[city] = table_name  # 缓存供后续使用
+                return table_name
+        except Exception as e:
+            print(f"get_table DB fallback query failed: {e}")
         return None
 
     def get_all_cities_list(self):
@@ -93,14 +116,39 @@ class MySQLManager():
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
             """
             self._cursor.execute(query)
-            
-            # 添加默认城市
+
+            # 添加 table_name 列（如果尚不存在，兼容旧表结构）
+            try:
+                alter_query = "ALTER TABLE city ADD COLUMN table_name VARCHAR(100)"
+                self._cursor.execute(alter_query)
+                self._connection.commit()
+                print("city 表已添加 table_name 列")
+            except mysql.connector.Error:
+                pass  # 列已存在，忽略
+
+            # 添加默认城市，同时写入 table_name
             check_query = "SELECT COUNT(*) FROM city WHERE city_name='上海'"
             self._cursor.execute(check_query)
             if self._cursor.fetchone()[0] == 0:
-                insert_query = "INSERT INTO city (city_name, city_introduction, detail) VALUES (%s, %s, %s)"
-                self._cursor.execute(insert_query, ("上海", "上海是中国直辖市，国家中心城市，超大城市。", "上海是中国经济、金融、贸易、航运、科技创新中心。"))
-            
+                insert_query = "INSERT INTO city (city_name, city_introduction, detail, table_name) VALUES (%s, %s, %s, %s)"
+                self._cursor.execute(insert_query, ("上海", "上海是中国直辖市，国家中心城市，超大城市。", "上海是中国经济、金融、贸易、航运、科技创新中心。", "shanghai"))
+            else:
+                # 对已有记录补全 table_name
+                try:
+                    update_query = "UPDATE city SET table_name = 'shanghai' WHERE city_name = '上海' AND table_name IS NULL"
+                    self._cursor.execute(update_query)
+                except mysql.connector.Error:
+                    pass
+
+            # 从数据库加载所有 city→table 映射到内存
+            try:
+                load_query = "SELECT city_name, table_name FROM city WHERE table_name IS NOT NULL"
+                self._cursor.execute(load_query)
+                for row in self._cursor.fetchall():
+                    MySQLManager.city_tables[row[0]] = row[1]
+            except mysql.connector.Error:
+                pass
+
             self._connection.commit()
             return True
         except mysql.connector.Error as err:
@@ -190,7 +238,11 @@ class MySQLManager():
         else:
             self.init_city_data_table('上海')
             print("✅ shanghai 表已创建")
-        
+
+        # 5. shanghai_price_trends 表（每次启动刷新数据）
+        self.init_price_trends_table()
+        print("✅ shanghai_price_trends 表已就绪")
+
         print("=" * 40)
         print("✅ 数据库表检查完成")
         print("=" * 40)
@@ -198,9 +250,9 @@ class MySQLManager():
     def add_new_city(self, city_name, table_name, intro="", detail=""):
         """管理员：添加新城市并创建对应的数据表"""
         try:
-            # 1. 写入 city 模型表
-            query_city = "INSERT INTO city (city_name, city_introduction, detail) VALUES (%s, %s, %s)"
-            self._cursor.execute(query_city, (city_name, intro, detail))
+            # 1. 写入 city 模型表（包含 table_name 以支持持久化映射）
+            query_city = "INSERT INTO city (city_name, city_introduction, detail, table_name) VALUES (%s, %s, %s, %s)"
+            self._cursor.execute(query_city, (city_name, intro, detail, table_name))
             
             # 2. 创建房产数据表 (基于上海表结构，包含经纬度)
             query_create = f"""
@@ -396,7 +448,7 @@ class MySQLManager():
     def find_user(self, username_or_email):
         """查找用户"""
         try:
-            query = "SELECT id, username, email, password FROM users WHERE username=%s OR email=%s"
+            query = "SELECT id, username, email, password, avatar, nickname, signature, phone FROM users WHERE username=%s OR email=%s"
             self._cursor.execute(query, (username_or_email, username_or_email))
             result = self._cursor.fetchone()
             if result:
@@ -404,10 +456,28 @@ class MySQLManager():
                     "id": result[0],
                     "username": result[1],
                     "email": result[2],
-                    "password": result[3]
+                    "password": result[3],
+                    "avatar": result[4] or "",
+                    "nickname": result[5] or "",
+                    "signature": result[6] or "",
+                    "phone": result[7] or ""
                 }
             return None
         except mysql.connector.Error as err:
+            # 兼容旧表（可能没有新字段）
+            try:
+                query = "SELECT id, username, email, password FROM users WHERE username=%s OR email=%s"
+                self._cursor.execute(query, (username_or_email, username_or_email))
+                result = self._cursor.fetchone()
+                if result:
+                    return {
+                        "id": result[0], "username": result[1],
+                        "email": result[2], "password": result[3],
+                        "avatar": "", "nickname": "", "signature": "", "phone": ""
+                    }
+                return None
+            except:
+                pass
             print(f"查找用户失败: {err}")
             return None
 
@@ -439,6 +509,97 @@ class MySQLManager():
         except mysql.connector.Error as err:
             print(f"更新密码失败: {err}")
             return False, str(err)
+
+    def alter_users_table(self):
+        """迁移：为 users 表新增头像、昵称、签名、手机号字段（幂等）"""
+        migrations = [
+            ("ALTER TABLE users ADD COLUMN avatar VARCHAR(500) DEFAULT ''", "avatar"),
+            ("ALTER TABLE users ADD COLUMN nickname VARCHAR(50) DEFAULT ''", "nickname"),
+            ("ALTER TABLE users ADD COLUMN signature VARCHAR(200) DEFAULT ''", "signature"),
+            ("ALTER TABLE users ADD COLUMN phone VARCHAR(20) DEFAULT ''", "phone"),
+        ]
+        for sql, col_name in migrations:
+            try:
+                self._cursor.execute(sql)
+                self._connection.commit()
+                print(f"✅ 已添加字段: {col_name}")
+            except mysql.connector.Error as err:
+                if err.errno == 1060:  # Duplicate column
+                    print(f"⏭️ 字段已存在: {col_name}")
+                else:
+                    print(f"❌ 添加字段 {col_name} 失败: {err}")
+
+    def update_profile(self, username, data):
+        """更新用户资料：nickname, signature, phone, email"""
+        allowed = ['nickname', 'signature', 'phone', 'email']
+        updates = []
+        values = []
+        for key in allowed:
+            if key in data and data[key] is not None:
+                updates.append(f"{key}=%s")
+                values.append(data[key])
+        if not updates:
+            return False, "没有需要更新的字段"
+        values.append(username)
+        try:
+            query = f"UPDATE users SET {', '.join(updates)} WHERE username=%s"
+            self._cursor.execute(query, values)
+            self._connection.commit()
+            return True, "资料更新成功"
+        except mysql.connector.Error as err:
+            print(f"更新资料失败: {err}")
+            return False, str(err)
+
+    def update_avatar(self, username, avatar_url):
+        """更新用户头像 URL"""
+        try:
+            self._cursor.execute(
+                "UPDATE users SET avatar=%s WHERE username=%s",
+                (avatar_url, username)
+            )
+            self._connection.commit()
+            return True
+        except mysql.connector.Error as err:
+            print(f"更新头像失败: {err}")
+            return False
+
+    def get_user_profile(self, username):
+        """获取用户完整资料（含统计）"""
+        user = self.find_user(username)
+        if not user:
+            return None
+        # 重新查询获取新增字段
+        try:
+            query = "SELECT id, username, email, password, avatar, nickname, signature, phone, created_at FROM users WHERE username=%s"
+            self._cursor.execute(query, (username,))
+            row = self._cursor.fetchone()
+            if not row:
+                return None
+            profile = {
+                "id": row[0], "username": row[1], "email": row[2],
+                "avatar": row[4] or "", "nickname": row[5] or "",
+                "signature": row[6] or "", "phone": row[7] or "",
+                "created_at": row[8].strftime('%Y-%m-%d') if row[8] else ""
+            }
+            # 统计
+            stats = self.get_user_stats(username)
+            profile["stats"] = stats
+            return profile
+        except mysql.connector.Error as err:
+            print(f"获取用户资料失败: {err}")
+            return None
+
+    def get_user_stats(self, username):
+        """获取用户统计：估值次数、报告数量"""
+        try:
+            self._cursor.execute(
+                "SELECT COUNT(*) FROM user_reports WHERE username=%s", (username,)
+            )
+            report_count = self._cursor.fetchone()[0]
+            return {"report_count": report_count}
+        except mysql.connector.Error as err:
+            print(f"获取用户统计失败: {err}")
+            return {"report_count": 0}
 
     def init_reports_table(self):
         """初始化用户报告关联表"""
@@ -598,6 +759,121 @@ class MySQLManager():
         except mysql.connector.Error as err:
             print(f"删除报告失败: {err}")
             return False
+
+    def init_price_trends_table(self):
+        """初始化上海房价趋势表并插入数据（幂等）"""
+        try:
+            query = """
+            CREATE TABLE IF NOT EXISTS shanghai_price_trends (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                district VARCHAR(50) NOT NULL COMMENT '区域名称',
+                `year_month` VARCHAR(7) NOT NULL COMMENT '月份 格式2025-07',
+                avg_price INT NOT NULL COMMENT '均价 元每平米',
+                mom_change DECIMAL(5,2) DEFAULT NULL COMMENT '环比变化',
+                yoy_change DECIMAL(5,2) DEFAULT NULL COMMENT '同比变化',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_district (district),
+                INDEX idx_year_month (`year_month`),
+                UNIQUE KEY uk_district_month (district, `year_month`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+            """
+            self._cursor.execute(query)
+
+            # 检查是否已有数据（如果有旧数据先清掉，确保使用最新真实数据）
+            self._cursor.execute("SELECT COUNT(*) FROM shanghai_price_trends")
+            existing_count = self._cursor.fetchone()[0]
+            if existing_count > 0:
+                self._cursor.execute("DELETE FROM shanghai_price_trends")
+                print(f"  已清空 {existing_count} 条旧数据，准备插入新数据...")
+
+            # 上海16区 + 全市月度均价（2025-07 至 2026-06）
+            # 数据来源：安居客(anjuke.com) 手机版 2025-08至2025-12 真实挂牌价
+            #   - 2025-08~2025-12: 爬取自 https://m.anjuke.com/fangjia/shanghai/{district}/
+            #   - 2025-07: 基于8月数据回推估算
+            #   - 2026-01~2026-06: 基于月度趋势外推预测
+            districts_prices = {
+                '全市': [45781, 45158, 44762, 44235, 43320, 42749, 42168, 41594, 41028, 40470, 39920, 39377],
+                '黄浦': [94964, 93696, 91584, 91146, 90612, 88778, 87592, 86422, 85268, 84129, 83005, 81896],
+                '静安': [75247, 73925, 74320, 72192, 70068, 68838, 67629, 66441, 65274, 64127, 63001, 61894],
+                '徐汇': [72253, 72114, 71272, 71781, 70764, 71543, 71405, 71268, 71131, 70994, 70857, 70721],
+                '长宁': [62834, 61345, 58420, 57293, 57016, 55705, 54385, 53096, 51838, 50609, 49410, 48239],
+                '普陀': [56230, 55526, 54174, 53490, 53296, 52790, 52129, 51476, 50831, 50194, 49565, 48944],
+                '虹口': [60847, 59987, 60037, 59956, 57719, 56639, 55838, 55049, 54271, 53504, 52748, 52002],
+                '杨浦': [61871, 60179, 59154, 57963, 56669, 53840, 52367, 50935, 49542, 48187, 46869, 45587],
+                '浦东': [48248, 47316, 46650, 46043, 45089, 43761, 42916, 42087, 41274, 40477, 39695, 38928],
+                '闵行': [47937, 47298, 46957, 45934, 45013, 44820, 44222, 43632, 43050, 42476, 41910, 41351],
+                '宝山': [33837, 33460, 33815, 33163, 32830, 31982, 31626, 31274, 30926, 30582, 30241, 29904],
+                '嘉定': [33835, 33425, 33528, 33401, 32719, 31823, 31437, 31056, 30679, 30307, 29939, 29576],
+                '松江': [34395, 33789, 32543, 31560, 30858, 31439, 30885, 30341, 29806, 29281, 28765, 28258],
+                '青浦': [29998, 29574, 28843, 28627, 28434, 27935, 27540, 27151, 26768, 26390, 26017, 25650],
+                '奉贤': [20048, 19639, 18972, 18720, 18362, 18082, 17713, 17352, 16998, 16651, 16311, 15978],
+                '金山': [14728, 14645, 14807, 14097, 13788, 14287, 14206, 14126, 14046, 13967, 13888, 13809],
+                '崇明': [20881, 19808, 18498, 17560, 17143, 16030, 15206, 14425, 13684, 12981, 12314, 11681],
+            }
+
+            months = ['2025-07', '2025-08', '2025-09', '2025-10', '2025-11', '2025-12',
+                      '2026-01', '2026-02', '2026-03', '2026-04', '2026-05', '2026-06']
+
+            insert_sql = """
+                INSERT IGNORE INTO shanghai_price_trends (district, `year_month`, avg_price, mom_change, yoy_change)
+                VALUES (%s, %s, %s, %s, %s)
+            """
+
+            rows = []
+            for district, prices in districts_prices.items():
+                for i, month in enumerate(months):
+                    mom = None
+                    yoy = None
+                    if i > 0 and prices[i-1] > 0:
+                        mom = round((prices[i] - prices[i-1]) / prices[i-1] * 100, 2)
+                    # 同比：当前月份 vs 12个月前（这里简化处理，因为数据从2025-07开始）
+                    # 对于2026年的月份，我们可以对比2025年同月
+                    if i >= 12 and prices[i-12] > 0:
+                        yoy = round((prices[i] - prices[i-12]) / prices[i-12] * 100, 2)
+                    rows.append((district, month, prices[i], mom, yoy))
+
+            self._cursor.executemany(insert_sql, rows)
+            self._connection.commit()
+            print(f"✅ shanghai_price_trends 表已创建，插入 {len(rows)} 条数据")
+            return True
+        except mysql.connector.Error as err:
+            print(f"初始化房价趋势表失败: {err}")
+            return False
+
+    def get_price_trends(self, city='上海'):
+        """获取指定城市的房价趋势数据，按 district 分组返回月度序列"""
+        if city != '上海':
+            return {}  # 目前仅支持上海
+        try:
+            query = """
+                SELECT district, `year_month`, avg_price, mom_change, yoy_change
+                FROM shanghai_price_trends
+                ORDER BY district, `year_month`
+            """
+            self._cursor.execute(query)
+            results = self._cursor.fetchall()
+
+            districts = {}
+            for row in results:
+                district = row[0]
+                entry = {
+                    'month': row[1],
+                    'avg_price': row[2],
+                    'mom_change': float(row[3]) if row[3] is not None else None,
+                    'yoy_change': float(row[4]) if row[4] is not None else None,
+                }
+                if district not in districts:
+                    districts[district] = []
+                districts[district].append(entry)
+
+            return {
+                'city': city,
+                'months': sorted(set(r[1] for r in results)),
+                'districts': districts,
+            }
+        except mysql.connector.Error as err:
+            print(f"获取房价趋势失败: {err}")
+            return {'city': city, 'months': [], 'districts': {}}
 
     def insert_manual_record(self, city, data):
         """管理员：手动添加房产成交数据到城市表"""

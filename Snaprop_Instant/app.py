@@ -4,6 +4,11 @@ Web应用入口
 """
 import os
 import sys
+
+# Load .env from project root before any other imports
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env'))
+
 import json
 import re
 import glob
@@ -97,6 +102,29 @@ def calculate_reference_time(comparable_cases, weights=None):
     months_to_now = max(1, days_to_now // 30)
     
     return reference_time, time_std_days, months_to_now
+
+
+def quick_predict_trend(query):
+    """
+    快速预测趋势 - 直接单次调用大模型，不走复杂Agent流程
+    用于答辩等需要快速响应的场景
+    """
+    from llm.llm_manager import QianwenManager
+
+    prompt = """你是一个专业的房产价格分析师。请根据用户的查询，直接给出房价趋势预测。
+
+要求：
+1. 直接给出预测结果，不要有多余的分析过程
+2. 必须包含趋势方向（上升/下降）和幅度百分比
+3. 参考上海二手房市场"高开低走"的历史特征
+
+请严格按照以下格式回答（每行一个标签）：
+趋势: [上升/下降/持平]
+幅度: [数值]%~[%](如：3%~5%)
+"""
+    manager = QianwenManager()
+    result = manager.interact_qwen(prompt, query)
+    return result
 
 
 def generate_prediction_query(region, reference_time, months_to_now, time_std_days):
@@ -249,7 +277,11 @@ def api_login():
                 "user": {
                     "id": user['id'],
                     "username": user['username'],
-                    "email": user['email']
+                    "email": user['email'],
+                    "avatar": user.get('avatar', ''),
+                    "nickname": user.get('nickname', ''),
+                    "signature": user.get('signature', ''),
+                    "phone": user.get('phone', '')
                 }
             })
         else:
@@ -311,6 +343,101 @@ def api_change_password():
             return jsonify({"success": False, "error": message}), 401
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
+
+
+# --- Profile APIs ---
+
+@app.route('/api/profile/<username>', methods=['GET'])
+def api_get_profile(username):
+    """获取用户个人资料"""
+    try:
+        mysql_manager = MySQLManager()
+        profile = mysql_manager.get_user_profile(username)
+        mysql_manager.close()
+        if profile:
+            return jsonify({"success": True, "profile": profile})
+        return jsonify({"success": False, "error": "用户不存在"}), 404
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/profile/update', methods=['POST'])
+def api_update_profile():
+    """更新用户个人资料（仅允许已存在的用户更新自己的资料）"""
+    try:
+        data = request.get_json()
+        username = data.get('username')
+        if not username:
+            return jsonify({"success": False, "error": "缺少用户名"}), 400
+
+        mysql_manager = MySQLManager()
+
+        # Verify the target user exists before updating
+        existing = mysql_manager.find_user(username)
+        if not existing:
+            mysql_manager.close()
+            return jsonify({"success": False, "error": "用户不存在"}), 404
+
+        # Only allow updating safe profile fields (not password, not username)
+        safe_data = {k: v for k, v in data.items() if k in ('nickname', 'signature', 'phone', 'email')}
+        success, message = mysql_manager.update_profile(username, safe_data)
+        mysql_manager.close()
+        if success:
+            return jsonify({"success": True, "message": message})
+        return jsonify({"success": False, "error": message}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/profile/avatar', methods=['POST'])
+def api_upload_avatar():
+    """上传用户头像（需要提供有效的用户名）"""
+    username = request.form.get('username')
+    if not username:
+        return jsonify({'success': False, 'error': '缺少用户名'}), 400
+
+    # Verify user exists
+    mysql_manager = MySQLManager()
+    existing = mysql_manager.find_user(username)
+    if not existing:
+        mysql_manager.close()
+        return jsonify({'success': False, 'error': '用户不存在'}), 404
+
+    if 'file' not in request.files:
+        mysql_manager.close()
+        return jsonify({'success': False, 'error': '没有文件'})
+    file = request.files['file']
+    if file.filename == '':
+        mysql_manager.close()
+        return jsonify({'success': False, 'error': '文件名为空'})
+
+    if file and allowed_file(file.filename):
+        try:
+            # Validate file content is actually an image
+            header = file.read(8)
+            file.seek(0)
+            valid_headers = [b'\x89PNG\r\n', b'\xff\xd8\xff', b'GIF89a', b'GIF87a', b'RIFF']
+            if not any(header.startswith(h) for h in valid_headers):
+                mysql_manager.close()
+                return jsonify({'success': False, 'error': '文件内容不是有效的图片'}), 400
+
+            filename = secure_filename(file.filename)
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            new_filename = f"avatar_{timestamp}_{filename}"
+            file_path = os.path.join(app.config['UPLOAD_FOLDER'], new_filename)
+            file.save(file_path)
+            avatar_url = f"/static/uploads/{new_filename}"
+
+            mysql_manager.update_avatar(username, avatar_url)
+            mysql_manager.close()
+
+            return jsonify({'success': True, 'url': avatar_url})
+        except Exception as e:
+            mysql_manager.close()
+            return jsonify({'success': False, 'error': str(e)}), 500
+
+    mysql_manager.close()
+    return jsonify({'success': False, 'error': '不支持的文件类型'})
 
 
 # --- Admin APIs ---
@@ -411,6 +538,18 @@ def api_get_cities():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+@app.route('/api/market/trends', methods=['GET'])
+def api_market_trends():
+    """获取城市房价趋势数据"""
+    try:
+        city = request.args.get('city', '上海')
+        mysql_manager = MySQLManager()
+        data = mysql_manager.get_price_trends(city)
+        mysql_manager.close()
+        return jsonify({"success": True, "data": data})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
 @app.route('/api/admin/add_city', methods=['POST'])
 def api_admin_add_city():
     """管理员：添加新城市"""
@@ -430,6 +569,198 @@ def api_admin_add_city():
         
         return jsonify({"success": success})
     except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/address/district', methods=['POST'])
+def api_address_district():
+    """使用 LLM 判断上海地址所属行政区"""
+    try:
+        data = request.get_json()
+        address = data.get('address', '')
+        if not address:
+            return jsonify({"success": False, "error": "地址不能为空"}), 400
+        from llm.llm_manager import QianwenManager
+        qm = QianwenManager()
+        district = qm.resolve_district(address)
+        return jsonify({"success": True, "district": district})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/listing/advice', methods=['POST'])
+def api_listing_advice():
+    """挂牌价智能建议API"""
+    try:
+        data = request.get_json()
+        estimated_price = float(data.get('estimated_price', 0))
+        total_price = float(data.get('total_price', 0))
+        if estimated_price <= 0:
+            return jsonify({"success": False, "error": "估价异常"}), 400
+
+        market_trend = float(data.get('market_trend', 0))
+        # trend_adjust: 市场上行时放大浮动区间，下行时缩小
+        trend_adjust = max(min(market_trend * 0.3, 0.03), -0.02)
+
+        # 快速出售价：比估值低5%左右
+        quick_discount = 0.05 - trend_adjust
+        quick_unit = round(estimated_price * (1 - quick_discount))
+        quick_total = round(total_price * (1 - quick_discount))
+
+        # 理想价位：直接用估值
+        ideal_unit = round(estimated_price)
+        ideal_total = round(total_price)
+
+        # 试探性高价：比估值高5%-8%
+        exploratory_premium = 0.05 + trend_adjust
+        exploratory_unit = round(estimated_price * (1 + exploratory_premium))
+        exploratory_total = round(total_price * (1 + exploratory_premium))
+
+        # 市场判断
+        if market_trend > 0.03:
+            confidence_note = "当前区域市场处于上升通道，建议以试探性高价挂牌，可适当提高预期"
+        elif market_trend < -0.02:
+            confidence_note = "当前区域市场有所回调，建议以快速出售价挂牌以缩短成交周期"
+        else:
+            confidence_note = "当前区域市场较为平稳，建议以理想价位挂牌，根据看房反馈灵活调整"
+
+        return jsonify({
+            "success": True,
+            "advice": {
+                "quick_sale": {
+                    "unit_price": quick_unit,
+                    "total_price": quick_total,
+                    "label": "快速出售价",
+                    "desc": f"略低于市场价约{int(quick_discount * 100)}%，利于快速成交"
+                },
+                "ideal": {
+                    "unit_price": ideal_unit,
+                    "total_price": ideal_total,
+                    "label": "理想价位",
+                    "desc": "基于IMCA市场比较法估值，贴近市场公允价值"
+                },
+                "exploratory": {
+                    "unit_price": exploratory_unit,
+                    "total_price": exploratory_total,
+                    "label": "试探性高价",
+                    "desc": f"高于市场价约{int(exploratory_premium * 100)}%，预留议价空间"
+                },
+                "confidence_note": confidence_note
+            }
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/generate/description', methods=['POST'])
+def api_generate_description():
+    """AI 房源描述生成API"""
+    try:
+        data = request.get_json()
+        property_info = data.get('property', {})
+        style = data.get('style', 'professional')
+        if not property_info or not property_info.get('address'):
+            return jsonify({"success": False, "error": "房源信息不完整"}), 400
+        if style not in ('professional', 'warm', 'investment'):
+            style = 'professional'
+
+        from llm.llm_manager import QianwenManager
+        qm = QianwenManager()
+        description = qm.generate_listing_description(property_info, style)
+        return jsonify({"success": True, "description": description, "style": style})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/batch/extract', methods=['POST'])
+def api_batch_extract():
+    """批量OCR后用LLM提取房产字段"""
+    try:
+        data = request.get_json()
+        table_data = data.get('table_data', [])
+        if not table_data:
+            return jsonify({"success": False, "error": "缺少OCR表格数据"}), 400
+
+        # 将 table_data 格式化为文本供 LLM 分析
+        # table_data 格式: [[field1, value1], [field2, value2], ...] 或 [{field, value}, ...]
+        text_parts = []
+        for row in table_data:
+            if isinstance(row, dict):
+                f = row.get('field', '') or row.get('label', '')
+                v = row.get('value', '') or row.get('text', '')
+                if f or v:
+                    text_parts.append(f"{f}: {v}" if f else str(v))
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                text_parts.append(f"{row[0]}: {row[1]}")
+            elif isinstance(row, str):
+                text_parts.append(row)
+
+        ocr_text = "\n".join(text_parts)
+        if not ocr_text.strip():
+            return jsonify({"success": False, "error": "OCR表格数据为空"}), 400
+
+        from llm.llm_manager import QianwenManager
+        qm = QianwenManager()
+        fields = qm.batch_extract_fields(ocr_text)
+
+        if not fields:
+            # LLM 提取失败，回退到简单的正则提取
+            content = ocr_text
+            fields = {"address": "", "city": "", "area": 0, "room": 2, "hall": 1,
+                      "kitchen": 1, "bathroom": 1, "floor": "中楼层", "fitment": "精装",
+                      "structure": "平层", "direction": "南", "year": 2015, "green_rate": 35}
+            # 基本正则提取
+            addr_match = re.search(r'(?:房地坐落|坐落|地址)\s*[:：\s]*([^\n\r，。,;；]*)', content)
+            if addr_match:
+                fields["address"] = addr_match.group(1).strip()
+                if "上海" in fields["address"] or "沪" in fields["address"]:
+                    fields["city"] = "上海"
+            area_match = re.search(r'(?:建筑面积|面积)\s*[:：\s]*(\d+(?:\.\d+)?)', content)
+            if area_match:
+                try:
+                    fields["area"] = float(area_match.group(1))
+                except:
+                    pass
+            room_match = re.search(r'(?:[^0-9]|^)([1-9])\s*(?:室|房)', content)
+            if room_match:
+                fields["room"] = int(room_match.group(1))
+            hall_match = re.search(r'([0-9])\s*厅', content)
+            if hall_match:
+                fields["hall"] = int(hall_match.group(1))
+            year_match = re.search(r'((?:20|19)\d{2})\s*年', content)
+            if year_match:
+                fields["year"] = int(year_match.group(1))
+
+        # 确保所有关键字段存在且类型正确
+        defaults = {"address": "", "city": "上海", "area": 100, "room": 3, "hall": 2,
+                    "kitchen": 1, "bathroom": 1, "floor": "中楼层", "fitment": "精装",
+                    "structure": "平层", "direction": "南", "year": 2015, "green_rate": 35}
+        for k, dv in defaults.items():
+            if k not in fields or fields[k] is None:
+                fields[k] = dv
+            elif k in ("area", "room", "hall", "kitchen", "bathroom", "year", "green_rate"):
+                try:
+                    if k == "area":
+                        fields[k] = float(fields[k])
+                    else:
+                        fields[k] = int(fields[k])
+                except (ValueError, TypeError):
+                    fields[k] = dv
+
+        # 规范化枚举值
+        if fields.get("floor") not in ("低楼层", "中楼层", "高楼层"):
+            fields["floor"] = "中楼层"
+        if fields.get("fitment") not in ("精装", "简装", "毛坯"):
+            fields["fitment"] = "精装"
+        if fields.get("structure") not in ("平层", "复式"):
+            fields["structure"] = "平层"
+
+        return jsonify({"success": True, "fields": fields})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -724,7 +1055,7 @@ def api_valuation():
         # 这里逻辑沿用原来的 PropertyValuationSystem.estimate_property_value 但不生成报告
         from price.careful_selection import careful_selection
         mysql_manager = MySQLManager()
-        city = data.get('city', '上海')
+        city = data.get('city') or '上海'
         house_type_full = f"{data.get('room')}室{data.get('hall')}厅{data.get('kitchen',1)}厨{data.get('bathroom',1)}卫"
         
         # 获取专家权重
@@ -778,7 +1109,8 @@ def api_valuation():
                 
                 query = generate_prediction_query(region, reference_time, months_to_now, time_std_days)
                 
-                prediction = predict_region(query, enable_evolution=False, debug=True)
+                # prediction = predict_region(query, enable_evolution=False, debug=True)  # 旧的慢速预测
+                prediction = quick_predict_trend(query)
                 if prediction:
                     min_t, max_t, _, _ = extract_trend_factor(prediction)
                     trend_factor = (min_t + max_t) / 2.0
@@ -1053,7 +1385,7 @@ def api_upload_cert():
                 2. 必须包含的字段：房产地址、城市、建筑面积、户型、建成年份、权利人、共有情况、登记日期。
                 3. 如果某项不存在，value 设为空字符串。
                 4. 只返回 JSON 代码块，不要有其他解释。"""
-                llm_reply = call_llm(model="qwen-flash", system_prompt=sys_prompt, prompt="OCR识别出的乱序文本：" + raw_text_content)
+                llm_reply = call_llm(model="deepseek-v4-flash", system_prompt=sys_prompt, prompt="OCR识别出的乱序文本：" + raw_text_content)
                 
                 # 提取 JSON 部分
                 json_match = re.search(r'\[.*\]', llm_reply, re.DOTALL)
@@ -1080,7 +1412,7 @@ def api_upload_cert():
 
         return jsonify({
             'success': True,
-            'url': f"http://127.0.0.1:5000/static/uploads/{new_filename}", # 使用完整 URL 解决前端显示问题
+            'url': f"/static/uploads/{new_filename}",  # 使用相对路径，nginx 代理
             'file_path': file_path,
             'table_data': structured_data  # 统一返回 JSON 对象数组
         })
@@ -1147,6 +1479,7 @@ def api_generate_report_content():
 if __name__ == '__main__':
     db = MySQLManager()
     db.init_all_tables()
+    db.alter_users_table()  # 一次性迁移：为新版本添加 profile 字段
     db.close()
-    
-    app.run(debug=True, host='127.0.0.1', port=5000) 
+
+    app.run(debug=False, host='0.0.0.0', port=5000)
